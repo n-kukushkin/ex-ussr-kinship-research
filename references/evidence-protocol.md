@@ -248,6 +248,8 @@ Judge each path separately. In a pedigree with cousin marriages the same ancesto
 
 Prioritize the check that would settle the most. If an edge is refuted, withdraw only people with no other path to the subject, and keep their records.
 
+In a large register, `python3 scripts/audit_evidence.py --case-dir PATH --open-parent-links PERSON_ID` lists the ancestor IDs that each open link alone connects to that person. It reads `parent-of` rows with any `biological_legal_household` value, so check the role before calling someone a blood ancestor. Paths may use every status except `contradicted`. Links with status `hypothesis`, `unresolved`, empty or unrecognized count as open. A second row for the same parent and child is a separate link and keeps the path. Each link is removed alone. Two open links can hold an ancestor together and both then show another path. Rows naming unknown people, and rows whose type is empty or a variant such as `father-of`, are left out and listed. Results around a cycle are unreliable until it is corrected. The list does not say which link is likely, or which check is cheap.
+
 ### Adoptive, guardianship, step and household relationships
 
 Preserve the source’s exact category. Never recast legal or household relationships as biological.

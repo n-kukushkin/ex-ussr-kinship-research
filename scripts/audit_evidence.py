@@ -633,6 +633,82 @@ def verify_local_files(case_dir: Path, artifacts: list[dict[str, str]],
     return dict(counts, unresolved_without_digest=sorted(unresolved))
 
 
+def open_parent_links(persons: list[dict[str, str]], relationships: list[dict[str, str]], subject: str) -> dict:
+    """Предки, которые остались бы без пути к лицу, если убрать одну открытую связь с родителем.
+
+    Учитываются только строки parent-of (A — родитель, B — ребёнок) с любым значением
+    biological_legal_household. Путь проходит по всем статусам, кроме contradicted;
+    открытыми считаются hypothesis, unresolved, пустой и неизвестный статус.
+    Строка реестра — отдельная связь: вторая строка о том же родителе сохраняет путь.
+    """
+    known = {row["person_id"] for row in persons if row.get("person_id")}
+    limits: dict[str, list[str]] = {"unread_type": [], "unknown_person": [], "cycle": []}
+    parents: dict[str, list[tuple[str, int]]] = {}
+    links: dict[int, tuple[str, str, str, str]] = {}
+    for index, row in enumerate(relationships):
+        status, kind = row.get("status", "").casefold(), row.get("relationship_type", "")
+        label = row.get("relationship_id", "") or "<без ID>"
+        if kind != "parent-of":
+            # Пропущенная связь с родителем сделала бы другую связь последней; называем такие строки.
+            if not kind or "parent-of" in (relationship_type_warning(kind) or ""):
+                limits["unread_type"].append(label)
+            continue
+        if status == "contradicted":
+            continue
+        parent, child = row.get("person_a_id", ""), row.get("person_b_id", "")
+        if parent not in known or child not in known:
+            limits["unknown_person"].append(label)
+            continue
+        links[index] = (label, parent, child, status)
+        parents.setdefault(child, []).append((parent, index))
+
+    def reached(start: str, without: int | None = None) -> set[str]:
+        found, queue = {start}, [start]
+        while queue:
+            for parent, index in parents.get(queue.pop(), ()):
+                if index != without and parent not in found:
+                    found.add(parent)
+                    queue.append(parent)
+        return found
+
+    ancestors = reached(subject) if subject in known else set()
+    # Убираем по очереди лиц без неразобранных родителей. Остаток держат циклы; связь внутри
+    # цикла — та, по которой от родителя можно снова вернуться к ребёнку.
+    waiting = {person: len(parents.get(person, ())) for person in ancestors}
+    children: dict[str, list[str]] = {}
+    for person in ancestors:
+        for parent, _ in parents.get(person, ()):
+            children.setdefault(parent, []).append(person)
+    ready = [person for person, count in waiting.items() if not count]
+    while ready:
+        person = ready.pop()
+        del waiting[person]
+        for child in children.get(person, ()):
+            waiting[child] -= 1
+            if not waiting[child]:
+                ready.append(child)
+    above = {person: reached(person) for person in waiting}
+
+    pairs = Counter((parent, child) for _, parent, child, _ in links.values())
+    result = []
+    for index, (label, parent, child, status) in links.items():
+        if child not in ancestors:
+            continue
+        if child in above.get(parent, ()):
+            limits["cycle"].append(label)
+        if status in VALID_CLAIM_STATUSES - {"", "hypothesis", "unresolved"}:
+            continue
+        lost = ancestors - reached(subject, index) if pairs[parent, child] == 1 else set()
+        result.append({"relationship_id": label, "ancestors_without_other_path": sorted(lost)})
+    return {
+        "subject": subject,
+        "subject_found": subject in known,
+        "ancestors": max(len(ancestors) - 1, 0),
+        "links": sorted(result, key=lambda link: (-len(link["ancestors_without_other_path"]), link["relationship_id"])),
+        "limits": {key: sorted(labels) for key, labels in limits.items()},
+    }
+
+
 DEFAULT_REPORTS = ("final-report.md", "report.html")
 DEFAULT_SEARCH_LOGS = ("search-log.csv",)
 REPORT_KINDS = {".md": "markdown", ".markdown": "markdown", ".html": "html", ".htm": "html"}
@@ -673,6 +749,10 @@ def parse_args() -> argparse.Namespace:
                         help="Часть журнала поиска относительно папки дела; можно повторять. "
                              "По умолчанию search-log.csv, если он есть; ID поисков должны быть "
                              "уникальны во всех выбранных частях")
+    parser.add_argument("--open-parent-links", metavar="PERSON_ID",
+                        help="Показать предков этого лица, которые держатся на одной открытой связи parent-of "
+                             "(hypothesis, unresolved, пустой или неизвестный статус); связи contradicted не "
+                             "учитываются. Только сводка: статусы и код возврата не меняются")
     parser.add_argument(
         "--strict",
         action="store_true",
@@ -1068,6 +1148,9 @@ def main() -> int:
     if args.check_chronology:
         summary["chronology"] = chronology(persons, relationships, args.limits, errors, warnings)
 
+    if args.open_parent_links is not None:
+        summary["open_parent_links"] = open_parent_links(persons, relationships, args.open_parent_links)
+
     if args.verify_local_files:
         summary["local_files"] = verify_local_files(case_dir, artifacts, errors, warnings)
 
@@ -1110,6 +1193,27 @@ def main() -> int:
             if forms:
                 print("- даты, которые проверка не читает (вид записи, цифры заменены на 9): "
                       + ", ".join(f"{form} — {count}" for form, count in forms.items()))
+        if args.open_parent_links is not None:
+            stats = summary["open_parent_links"]
+            if not stats["subject_found"]:
+                print("- открытые связи parent-of: указанного лица нет в реестре лиц, проверка не выполнена")
+            elif not relationships:
+                print("- открытые связи parent-of: в реестре связей не прочитано ни одной строки, проверка не выполнена")
+            else:
+                print(f"- открытые связи parent-of на путях от {stats['subject']} к предкам: {len(stats['links'])}, "
+                      f"предков по всем неопровергнутым путям: {stats['ancestors']}")
+                for link in stats["links"]:
+                    lost = link["ancestors_without_other_path"]
+                    print(f"  {link['relationship_id']}: "
+                          + (f"без неё нет другого пути к {len(lost)}: {', '.join(lost)}" if lost
+                             else "ко всем предкам есть другой путь"))
+            if stats["limits"]["unread_type"]:
+                print("  не учтены, тип связи пуст или записан не как parent-of: "
+                      + ", ".join(stats["limits"]["unread_type"]))
+            if stats["limits"]["unknown_person"]:
+                print("  не учтены, лица нет в реестре: " + ", ".join(stats["limits"]["unknown_person"]))
+            if stats["limits"]["cycle"]:
+                print("  связи образуют цикл, результат для путей через него ненадёжен: " + ", ".join(stats["limits"]["cycle"]))
         if args.verify_local_files:
             counts = summary["local_files"]
             print(f"- локальные файлы: совпало={counts['matched']}, расхождений={counts['mismatched']}, "

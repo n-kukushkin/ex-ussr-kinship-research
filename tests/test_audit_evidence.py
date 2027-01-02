@@ -75,6 +75,91 @@ class AuditCase(unittest.TestCase):
             ARTIFACT.format(id="A-0002", group=second_group, claims="C-0001"),
         )
 
+    def parent_links(self, *links: str, people: int) -> None:
+        """links: "parent child status"; the register row gets the next R- number."""
+        self.append("person-register.csv", *(PERSON.format(id=f"P-{n:04}") for n in range(3, people + 1)))
+        for number, link in enumerate(links, start=1):
+            parent, child, status = (link + " ").split(" ")[:3]
+            self.append("relationship-register.csv", RELATION.format(
+                id=f"R-{number:04}", claims="", artifacts="", groups="", status=status)
+                .replace("P-0001,parent-of,P-0002", f"P-{parent:0>4},parent-of,P-{child:0>4}"))
+
+    def open_links(self, subject: str = "P-0001") -> dict:
+        report = self.audit("--open-parent-links", subject)
+        summary = report["summary"]["open_parent_links"]
+        plain = self.audit()
+        self.assertEqual((plain["errors"], plain["warnings"]), (report["errors"], report["warnings"]))
+        self.assertNotIn("open_parent_links", plain["summary"])
+        return summary
+
+    def lost(self, summary: dict) -> dict:
+        return {link["relationship_id"]: link["ancestors_without_other_path"] for link in summary["links"]}
+
+    def test_open_parent_links_in_a_chain(self):
+        self.parent_links("2 1 hypothesis", "3 2 corroborated", "4 3 unresolved", "5 4 single-source", "6 5 contradicted",
+                          people=6)
+        summary = self.open_links()
+        self.assertEqual(self.lost(summary), {"R-0001": ["P-0002", "P-0003", "P-0004", "P-0005"],
+                                              "R-0003": ["P-0004", "P-0005"]})
+        self.assertEqual(summary["ancestors"], 4)
+        self.assertEqual(summary["limits"], {"unread_type": [], "unknown_person": [], "cycle": []})
+
+    def test_open_parent_links_keep_a_second_route_through_cousins(self):
+        # 2 and 3 are the parents of 1; both descend from 6, through 4 and 5.
+        self.parent_links("2 1 corroborated", "3 1 corroborated", "4 2 hypothesis", "5 3 hypothesis",
+                          "6 4 corroborated", "6 5 corroborated", people=6)
+        self.assertEqual(self.lost(self.open_links()), {"R-0003": ["P-0004"], "R-0004": ["P-0005"]})
+
+    def test_open_parent_links_keep_parallel_rows_apart(self):
+        self.parent_links("2 1 hypothesis", "2 1 corroborated", "3 2 hypothesis", "4 2 hypothesis", "4 2 contradicted",
+                          people=4)
+        self.assertEqual(self.lost(self.open_links()), {"R-0001": [], "R-0003": ["P-0003"], "R-0004": ["P-0004"]})
+
+    def test_open_parent_links_count_empty_and_unknown_statuses_and_no_other_types(self):
+        self.parent_links("2 1", "3 1 Maybe", "4 1 Hypothesis", people=5)
+        self.append("relationship-register.csv", RELATION.format(
+            id="R-0009", claims="", artifacts="", groups="", status="hypothesis")
+            .replace("P-0001,parent-of,P-0002", "P-0005,godparent-of,P-0001"))
+        self.assertEqual(self.lost(self.open_links()), {"R-0001": ["P-0002"], "R-0002": ["P-0003"], "R-0003": ["P-0004"]})
+
+    def test_open_parent_links_name_cycles_broken_rows_and_a_missing_subject(self):
+        self.parent_links("2 1 hypothesis", "3 2 corroborated", "2 3 corroborated", "99 1 hypothesis", "4 3 hypothesis",
+                          people=4)
+        summary = self.open_links()
+        self.assertEqual(summary["limits"], {"unread_type": [], "unknown_person": ["R-0004"], "cycle": ["R-0002", "R-0003"]})
+        self.assertEqual(self.lost(summary), {"R-0001": ["P-0002", "P-0003", "P-0004"], "R-0005": ["P-0004"]})
+        absent = self.open_links("P-0077")
+        self.assertEqual((absent["subject_found"], absent["ancestors"], absent["links"]), (False, 0, []))
+
+    def test_open_parent_links_name_rows_of_an_unread_type(self):
+        self.parent_links("2 1 hypothesis", "3 1 hypothesis", people=3)
+        self.update_row("relationship-register.csv", "R-0002", relationship_type="father-of")
+        summary = self.open_links()
+        self.assertEqual((self.lost(summary), summary["limits"]["unread_type"]), ({"R-0001": ["P-0002"]}, ["R-0002"]))
+        # Older registers have no such column: an empty result must not look like a clean one.
+        path = self.case / "relationship-register.csv"
+        path.write_text(path.read_text(encoding="utf-8").replace("relationship_type", "kind", 1), encoding="utf-8")
+        self.assertEqual(self.open_links()["limits"]["unread_type"], ["R-0001", "R-0002"])
+
+    def test_open_parent_links_do_not_report_an_unread_register_as_clean(self):
+        for content, subject, text in ((b"\xff\xfe", "P-0001", "не прочитано ни одной строки"), (None, "", "лица нет в реестре")):
+            if content:
+                (self.case / "relationship-register.csv").write_bytes(content)
+            result = self.run_script("audit_evidence.py", "--open-parent-links", subject)
+            self.assertIn(text, result.stdout)
+            self.assertIn("проверка не выполнена", result.stdout)
+
+    def test_open_parent_links_text_has_ids_only_and_changes_nothing(self):
+        self.parent_links("2 1 hypothesis", "3 2 corroborated", people=3)
+        self.update_row("person-register.csv", "P-0003", preferred_label="Не выводить имя")
+        before = {f: f.read_bytes() for f in self.case.glob("*.csv")}
+        plain, result = (self.run_script("audit_evidence.py", "--strict", *flags)
+                         for flags in ((), ("--open-parent-links", "P-0001")))
+        self.assertEqual(result.returncode, plain.returncode)
+        self.assertIn("R-0001: без неё нет другого пути к 2: P-0002, P-0003", result.stdout)
+        self.assertNotIn("Не выводить имя", result.stdout)
+        self.assertEqual(before, {f: f.read_bytes() for f in self.case.glob("*.csv")})
+
     def test_chronology_opt_in_strict_json_and_privacy(self):
         self.update_row("person-register.csv", "P-0001", birth_estimate="1928")
         self.update_row("person-register.csv", "P-0002", birth_estimate="1908-03-12",
